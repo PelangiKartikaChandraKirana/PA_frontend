@@ -1,0 +1,925 @@
+import sys
+
+content = """import 'dart:async';
+import 'dart:io';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:image/image.dart' as img;
+import 'package:google_fonts/google_fonts.dart';
+
+import '../services/api_service.dart';
+import '../services/attendance_rules.dart';
+import '../services/attendance_service.dart';
+
+class CameraPresensiPage extends StatefulWidget {
+  final bool isBypass;
+
+  const CameraPresensiPage({super.key, this.isBypass = false});
+
+  @override
+  State<CameraPresensiPage> createState() => _CameraPresensiPageState();
+}
+
+class _CameraPresensiPageState extends State<CameraPresensiPage>
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+  CameraController? _cameraController;
+
+  bool _isInitialized = false;
+  bool _isProcessingAttendance = false;
+  bool _isPreparingCamera = false;
+  bool _attendanceSent = false;
+  bool _isPageClosing = false;
+  bool _isUploadingFrame = false;
+
+  String _backendStatus = 'Idle';
+  double _backendElapsed = 0.0;
+  double _backendRequired = 10.0;
+
+  AttendanceMode _attendanceMode = AttendanceMode.outsideHours;
+  String _statusText = 'Menunggu instruksi...';
+  bool _showInstructions = true;
+
+  Timer? _livenessTimer;
+  String? _activeSessionId;
+  String? _activeLivenessToken;
+  bool _livenessValid = false;
+  int _currentStep = 0;
+
+  late final AnimationController _pulseController;
+
+  bool get _effectiveBypass => widget.isBypass && !kReleaseMode;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    
+    _pulseController = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 2),
+    )..repeat(reverse: true);
+
+    unawaited(AttendanceRules.syncSchedulesFromApi(force: true));
+    _refreshAttendanceMode();
+  }
+
+  Future<void> _initCamera() async {
+    if (_cameraController?.value.isInitialized == true) {
+      return;
+    }
+
+    setState(() {
+      _isPreparingCamera = true;
+    });
+
+    try {
+      final cameras = await availableCameras();
+      if (cameras.isEmpty) {
+        throw Exception('Kamera tidak ditemukan');
+      }
+
+      final frontCamera = cameras.firstWhere(
+        (c) => c.lensDirection == CameraLensDirection.front,
+        orElse: () => cameras.first,
+      );
+
+      final controller = CameraController(
+        frontCamera,
+        ResolutionPreset.medium,
+        enableAudio: false,
+        imageFormatGroup: Platform.isAndroid 
+            ? ImageFormatGroup.yuv420
+            : ImageFormatGroup.bgra8888,
+      );
+
+      _cameraController = controller;
+
+      await controller.initialize();
+      
+      if (!mounted || _isPageClosing) {
+        unawaited(controller.dispose());
+        return;
+      }
+
+      await controller.setFlashMode(FlashMode.off);
+
+      setState(() {
+        _isInitialized = true;
+      });
+
+    } catch (e) {
+      debugPrint('Kamera error: $e');
+      if (mounted && !_isPageClosing) {
+        setState(() {
+          _statusText = 'Kamera bermasalah: $e';
+        });
+      }
+    } finally {
+      if (mounted && !_isPageClosing) {
+        setState(() {
+          _isPreparingCamera = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _startVerification() async {
+    setState(() {
+      _showInstructions = false;
+      _statusText = 'Menyiapkan kamera HP...';
+      _livenessValid = false;
+      _currentStep = 0;
+    });
+
+    try {
+      await _initCamera();
+
+      if (!mounted || _isPageClosing) return;
+
+      setState(() {
+        _statusText = 'Menghubungkan ke server liveness...';
+      });
+
+      final resetResponse = await ApiService().resetFaceLiveness();
+      _activeSessionId = resetResponse['session_id'];
+
+      _startLivenessTimer();
+
+    } catch (e) {
+      if (!mounted || _isPageClosing) return;
+      setState(() {
+        _statusText = 'Gagal memulai liveness: $e';
+      });
+    }
+  }
+
+  void _startLivenessTimer() {
+    _livenessTimer?.cancel();
+    _livenessTimer = Timer.periodic(const Duration(milliseconds: 700), (timer) {
+      _processLivenessFrame();
+    });
+  }
+
+  Future<void> _processLivenessFrame() async {
+    if (_isUploadingFrame || _isPageClosing || _livenessValid || _attendanceSent || _isProcessingAttendance) return;
+    
+    _isUploadingFrame = true;
+    try {
+      if (_cameraController == null || !_cameraController!.value.isInitialized) {
+        return;
+      }
+      
+      final capture = await _cameraController!.takePicture();
+      
+      final response = await ApiService().submitFaceLivenessFrame(filePath: capture.path);
+      
+      if (!mounted || _isPageClosing || _livenessValid) return;
+      
+      setState(() {
+        _statusText = response['status'] ?? 'Memeriksa liveness...';
+        _currentStep = response['step'] ?? 0;
+        
+        if (response['warning'] != null && response['warning'].toString().isNotEmpty) {
+          _statusText = response['warning'];
+        }
+
+        if (response['valid'] == true) {
+          _livenessValid = true;
+          _activeLivenessToken = response['liveness_token'];
+          _statusText = 'Liveness berhasil diverifikasi!';
+          _livenessTimer?.cancel();
+          
+          unawaited(_captureAndSubmit());
+        }
+      });
+      
+    } catch (e) {
+      debugPrint('Liveness frame error: $e');
+    } finally {
+      if (mounted && !_isPageClosing) {
+        _isUploadingFrame = false;
+      }
+    }
+  }
+
+  void _refreshAttendanceMode() {
+    _attendanceMode = AttendanceRules.getAttendanceMode(DateTime.now());
+
+    if (_effectiveBypass && _attendanceMode == AttendanceMode.outsideHours) {
+      final hour = DateTime.now().hour;
+      _attendanceMode = (hour < 15)
+          ? AttendanceMode.checkIn
+          : AttendanceMode.checkOut;
+    }
+
+    if (_attendanceMode == AttendanceMode.outsideHours) {
+      _statusText = _effectiveBypass
+          ? 'Mode dev aktif. Arahkan wajah ke kamera.'
+          : 'Saat ini di luar jam absensi';
+    } else {
+      _statusText = _effectiveBypass
+          ? 'Mode dev aktif. Lanjutkan verifikasi.'
+          : 'Arahkan wajah ke kamera untuk memulai absensi otomatis';
+    }
+  }
+
+  Future<void> _captureAndSubmit() async {
+    if (_isProcessingAttendance || _attendanceSent || _isPageClosing) {
+      return;
+    }
+
+    _isProcessingAttendance = true;
+    try {
+      double latitude = -6.2088;
+      double longitude = 106.8456;
+
+      if (mounted) {
+        setState(() {
+          _statusText = 'Mengambil foto absensi...';
+        });
+      }
+
+      if (_cameraController == null ||
+          !_cameraController!.value.isInitialized) {
+        throw Exception('Kamera belum siap untuk mengambil foto absensi.');
+      }
+
+      final capture = await _cameraController!.takePicture();
+      
+      if (mounted) {
+        setState(() {
+          _statusText = 'Memampatkan ukuran foto...';
+        });
+      }
+
+      final bytes = await File(capture.path).readAsBytes();
+      final decodedImage = img.decodeImage(bytes);
+      File tempFile = File(capture.path);
+      if (decodedImage != null) {
+        final resizedImage = img.copyResize(decodedImage, width: decodedImage.width > decodedImage.height ? 600 : 0, height: decodedImage.height >= decodedImage.width ? 600 : 0);
+        final compressedBytes = img.encodeJpg(resizedImage, quality: 70);
+        tempFile = File(capture.path.replaceAll('.jpg', '_compressed.jpg'))..writeAsBytesSync(compressedBytes);
+      }
+
+      if (mounted) {
+        setState(() {
+          _statusText = 'Mengirim data absensi ke server...';
+        });
+      }
+
+      final response = await AttendanceService.submitAttendance(
+        mode: AttendanceRules.getModeValue(_attendanceMode),
+        imageFile: tempFile,
+        latitude: latitude,
+        longitude: longitude,
+        sessionId: _activeSessionId ?? '',
+        livenessToken: _activeLivenessToken ?? '',
+        debugMode: _effectiveBypass,
+        localLiveness: true,
+      );
+
+      if (!mounted || _isPageClosing) {
+        return;
+      }
+
+      if (response.success) {
+        setState(() {
+          _attendanceSent = true;
+          _statusText = response.message;
+        });
+
+        await Future.delayed(const Duration(milliseconds: 500));
+
+        if (!mounted || _isPageClosing) {
+          return;
+        }
+
+        _isPageClosing = true;
+        _isInitialized = false;
+
+        if (Navigator.canPop(context)) {
+          Navigator.pop(context, true);
+        }
+      } else {
+        throw Exception(response.message);
+      }
+    } catch (e) {
+      if (!mounted || _isPageClosing) return;
+
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          title: const Text(
+            'Informasi',
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          content: Text(e.toString().replaceAll('Exception: ', '')),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.pop(ctx);
+                if (!_isPageClosing) {
+                  setState(() {
+                    _livenessValid = false;
+                  });
+                  _startLivenessTimer(); // Coba liveness lagi
+                }
+              },
+              child: const Text(
+                'Tutup',
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  color: Colors.blue,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+
+      setState(() {
+        _statusText = 'Tertunda: $e';
+      });
+    } finally {
+      _isProcessingAttendance = false;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_isPageClosing) {
+      return;
+    }
+
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      _livenessTimer?.cancel();
+      final controller = _cameraController;
+      _cameraController = null;
+      _isInitialized = false;
+      if (controller != null) {
+        unawaited(controller.dispose());
+      }
+    } else if (state == AppLifecycleState.resumed && !_showInstructions) {
+      unawaited(_initCamera().then((_) {
+        _startLivenessTimer();
+      }).catchError((_) {}));
+    }
+  }
+
+  @override
+  void dispose() {
+    _isPageClosing = true;
+    _livenessTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _pulseController.dispose();
+    final controller = _cameraController;
+    _cameraController = null;
+    if (controller != null) {
+      unawaited(controller.dispose());
+    }
+    super.dispose();
+  }
+
+  double _progressValue() {
+    if (_attendanceSent || _livenessValid) {
+      return 1.0;
+    }
+    if (_isProcessingAttendance) {
+      return 0.92;
+    }
+    if (_attendanceMode == AttendanceMode.outsideHours) {
+      return 0.15;
+    }
+    if (_currentStep > 0) {
+      return 0.25 + (_currentStep * 0.25);
+    }
+    return 0.18;
+  }
+
+  Color _guideColor() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    if (_attendanceSent || _livenessValid) {
+      return const Color(0xFF22C55E);
+    }
+    if (_isProcessingAttendance) {
+      return isDark ? const Color(0xFFA78BFA) : const Color(0xFF7C3AED);
+    }
+    if (_attendanceMode == AttendanceMode.outsideHours) {
+      return Colors.grey.shade400;
+    }
+    return isDark ? const Color(0xFFA78BFA) : const Color(0xFF7C3AED);
+  }
+
+  IconData _statusIcon() {
+    if (_attendanceSent || _livenessValid) {
+      return Icons.check_circle;
+    }
+    if (_attendanceMode == AttendanceMode.outsideHours) {
+      return Icons.access_time_filled;
+    }
+    if (_isProcessingAttendance) {
+      return Icons.verified;
+    }
+    return Icons.face_retouching_natural;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bgColor = isDark ? const Color(0xFF0F172A) : Colors.white;
+    final primaryColor = isDark ? const Color(0xFFA78BFA) : const Color(0xFF0A2647);
+
+    if (_showInstructions) {
+      return _buildInstructionScreen(colorScheme);
+    }
+
+    return Scaffold(
+      backgroundColor: bgColor,
+      appBar: AppBar(
+        backgroundColor: bgColor,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        centerTitle: true,
+        leading: IconButton(
+          icon: Icon(
+            Icons.arrow_back_ios_new_rounded,
+            color: primaryColor,
+            size: 20,
+          ),
+          onPressed: () => Navigator.pop(context),
+        ),
+        title: Text(
+          'Absensi Wajah',
+          style: GoogleFonts.outfit(
+            color: primaryColor,
+            fontSize: 20,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+      body: !_isInitialized
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    if (_isPreparingCamera)
+                      const CircularProgressIndicator()
+                    else
+                      const Icon(
+                        Icons.videocam_off_rounded,
+                        color: Colors.redAccent,
+                        size: 42,
+                      ),
+                    const SizedBox(height: 16),
+                      Text(
+                        _isPreparingCamera ? 'Menyiapkan kamera...' : _statusText,
+                        textAlign: TextAlign.center,
+                        style: GoogleFonts.outfit(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: isDark ? Colors.white70 : Colors.grey[700],
+                        ),
+                      ),
+                    if (!_isPreparingCamera) ...[
+                      const SizedBox(height: 16),
+                      ElevatedButton(
+                        onPressed: _startVerification,
+                        child: const Text('Coba Lagi'),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            )
+          : SafeArea(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(24, 10, 24, 32),
+                child: Column(
+                  children: [
+                    Opacity(
+                      opacity: 0.05,
+                      child: Image.asset(
+                        'assets/images/batik_pattern.png',
+                        height: 40,
+                        width: double.infinity,
+                        fit: BoxFit.cover,
+                        color: isDark ? Colors.white : const Color(0xFF0A2647),
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    _buildCameraCircle(),
+                    const SizedBox(height: 30),
+                    _buildBottomStatus(),
+                  ],
+                ),
+              ),
+            ),
+    );
+  }
+
+  Widget _buildCameraCircle() {
+    final circleSize = MediaQuery.of(context).size.width * 0.74;
+    final controller = _cameraController;
+
+    return SizedBox(
+      width: circleSize,
+      height: circleSize,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          ClipOval(
+            child: SizedBox(
+              width: circleSize,
+              height: circleSize,
+              child: controller == null || !controller.value.isInitialized
+                  ? const Center(child: CircularProgressIndicator())
+                  : FittedBox(
+                      fit: BoxFit.cover,
+                      child: SizedBox(
+                        width: circleSize,
+                        height: circleSize * controller.value.aspectRatio,
+                        child: CameraPreview(controller),
+                      ),
+                    ),
+            ),
+          ),
+          AnimatedBuilder(
+            animation: _pulseController,
+            builder: (context, child) {
+              final pulse = _attendanceMode == AttendanceMode.outsideHours
+                  ? 1.0
+                  : 1.0 + (_pulseController.value * 0.015);
+
+              return Transform.scale(
+                scale: pulse,
+                child: CustomPaint(
+                  size: Size(circleSize, circleSize),
+                  painter: _ProgressArcPainter(
+                    color: _guideColor(),
+                    progress: _progressValue(),
+                    backgroundColor: Colors.grey.shade200,
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBottomStatus() {
+    final colorScheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    final bgColor = _attendanceSent || _livenessValid
+        ? (isDark ? const Color(0xFF064E3B) : const Color(0xFFECFDF5))
+        : _attendanceMode == AttendanceMode.outsideHours
+        ? (isDark ? const Color(0xFF7C2D12) : const Color(0xFFFFF7ED))
+        : _isProcessingAttendance
+        ? (isDark ? const Color(0xFF2E1065) : const Color(0xFFF5F3FF))
+        : colorScheme.surfaceContainerHighest;
+
+    final iconColor = _attendanceSent || _livenessValid
+        ? (isDark ? const Color(0xFF34D399) : const Color(0xFF16A34A))
+        : _attendanceMode == AttendanceMode.outsideHours
+        ? (isDark ? const Color(0xFFFBBF24) : const Color(0xFFF59E0B))
+        : _isProcessingAttendance
+        ? (isDark ? const Color(0xFFA78BFA) : const Color(0xFF7C3AED))
+        : colorScheme.onSurfaceVariant;
+
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 250),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(18),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(_statusIcon(), color: iconColor),
+          const SizedBox(width: 12),
+          Flexible(
+            child: Text(
+              _statusText,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: iconColor,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInstructionScreen(ColorScheme colorScheme) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final primaryColor = isDark ? const Color(0xFFA78BFA) : const Color(0xFF0A2647);
+    final bgColor = isDark ? const Color(0xFF0F172A) : Colors.white;
+
+    return Scaffold(
+      backgroundColor: bgColor,
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: Opacity(
+              opacity: isDark ? 0.08 : 0.05,
+              child: Image.asset(
+                'assets/images/batik_pattern.png',
+                fit: BoxFit.cover,
+                color: isDark ? Colors.white : const Color(0xFF0A2647),
+              ),
+            ),
+          ),
+          Positioned.fill(
+            child: Container(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    bgColor.withOpacity(0.2),
+                    bgColor,
+                  ],
+                ),
+              ),
+            ),
+          ),
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 30),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const SizedBox(height: 20),
+                  Hero(
+                    tag: 'verify_icon',
+                    child: Container(
+                      padding: const EdgeInsets.all(20),
+                      decoration: BoxDecoration(
+                        color: primaryColor.withOpacity(0.1),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: primaryColor.withOpacity(0.2),
+                          width: 2,
+                        ),
+                      ),
+                      child: Icon(
+                        Icons.face_unlock_rounded,
+                        size: 64,
+                        color: primaryColor,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 32),
+                  Text(
+                    'Panduan Verifikasi',
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.outfit(
+                      fontSize: 32,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: -0.5,
+                      color: isDark ? Colors.white : const Color(0xFF0A2647),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    'Posisikan wajah Anda pada kamera lalu ikuti instruksi seperti berkedip dan menggelengkan kepala.',
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.outfit(
+                      fontSize: 16,
+                      color: isDark ? Colors.white70 : Colors.grey[600],
+                      height: 1.5,
+                    ),
+                  ),
+                  const SizedBox(height: 40),
+                  Expanded(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(32),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: isDark 
+                            ? Colors.white.withOpacity(0.03) 
+                            : const Color(0xFF0A2647).withOpacity(0.02),
+                          borderRadius: BorderRadius.circular(32),
+                          border: Border.all(
+                            color: isDark 
+                              ? Colors.white.withOpacity(0.08) 
+                              : const Color(0xFF0A2647).withOpacity(0.05),
+                            width: 1.5,
+                          ),
+                        ),
+                        child: ListView(
+                          padding: const EdgeInsets.all(24),
+                          physics: const BouncingScrollPhysics(),
+                          children: [
+                            _buildInstructionItem(
+                              Icons.center_focus_strong_rounded,
+                              'Posisikan wajah di dalam frame kamera.',
+                              isDark,
+                            ),
+                            _buildInstructionItem(
+                              Icons.light_mode_rounded,
+                              'Pastikan cahaya cukup dan hindari cahaya dari belakang.',
+                              isDark,
+                            ),
+                            _buildInstructionItem(
+                              Icons.no_accounts_rounded,
+                              'Lepas masker, kacamata, atau penutup wajah lainnya.',
+                              isDark,
+                            ),
+                            _buildInstructionItem(
+                              Icons.person_outline_rounded,
+                              'Ikuti instruksi "Kedip" dan "Geleng" di layar HP Anda.',
+                              isDark,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 32),
+                  Container(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(20),
+                      boxShadow: [
+                        BoxShadow(
+                          color: primaryColor.withOpacity(0.3),
+                          blurRadius: 20,
+                          offset: const Offset(0, 10),
+                        ),
+                      ],
+                    ),
+                    child: ElevatedButton(
+                      onPressed: _startVerification,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: primaryColor,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 20),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        elevation: 0,
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            'MULAI VERIFIKASI',
+                            style: GoogleFonts.outfit(
+                              fontSize: 18,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 2,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          const Icon(Icons.arrow_forward_rounded, size: 22),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInstructionItem(
+    IconData icon,
+    String text,
+    bool isDark, {
+    bool isWarning = false,
+  }) {
+    final primaryColor = isDark ? const Color(0xFFA78BFA) : const Color(0xFF0A2647);
+    
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 24),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: isWarning
+                  ? Colors.amber.withOpacity(0.1)
+                  : primaryColor.withOpacity(0.08),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: isWarning
+                    ? Colors.amber.withOpacity(0.2)
+                    : primaryColor.withOpacity(0.15),
+                width: 1,
+              ),
+            ),
+            child: Icon(
+              icon,
+              size: 22,
+              color: isWarning ? Colors.amber[600] : primaryColor,
+            ),
+          ),
+          const SizedBox(width: 16),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  text,
+                  style: GoogleFonts.outfit(
+                    fontSize: 15,
+                    fontWeight: isWarning ? FontWeight.w700 : FontWeight.w600,
+                    color: isWarning 
+                      ? (isDark ? Colors.amber[200] : Colors.amber[900])
+                      : (isDark ? Colors.white.withOpacity(0.9) : Colors.blueGrey[800]),
+                    height: 1.4,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ProgressArcPainter extends CustomPainter {
+  final Color color;
+  final Color backgroundColor;
+  final double progress;
+
+  _ProgressArcPainter({
+    required this.color,
+    required this.backgroundColor,
+    required this.progress,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const strokeWidth = 14.0;
+    final radius =
+        (size.width < size.height ? size.width : size.height) / 2 -
+        strokeWidth / 2;
+    final center = Offset(size.width / 2, size.height / 2);
+
+    final backgroundPaint = Paint()
+      ..color = backgroundColor
+      ..strokeWidth = strokeWidth
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round;
+
+    final activePaint = Paint()
+      ..color = color
+      ..strokeWidth = strokeWidth
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round;
+
+    const startAngle = -1.5708 + 0.12;
+    const totalSweep = 3.14159 * 1.76;
+
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: radius),
+      startAngle,
+      totalSweep,
+      false,
+      backgroundPaint,
+    );
+
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: radius),
+      startAngle,
+      totalSweep * progress,
+      false,
+      activePaint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _ProgressArcPainter oldDelegate) {
+    return oldDelegate.color != color ||
+        oldDelegate.progress != progress ||
+        oldDelegate.backgroundColor != backgroundColor;
+  }
+}
+"""
+
+with open("lib/pages/camera_presensi_page.dart", "w") as f:
+    f.write(content)
