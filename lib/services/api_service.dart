@@ -9,7 +9,7 @@ import 'package:siapman_baru/services/device_service.dart';
 class ApiService {
   static const String _devBaseUrl = String.fromEnvironment(
     'API_BASE_URL_DEV',
-    defaultValue: 'https://siapman.aminssmile.my.id', // Ganti dengan http://10.0.2.2:8000/api jika menggunakan Android Emulator
+    defaultValue: 'https://siapman.aminssmile.my.id/api', // Ganti dengan http://10.0.2.2:8000/api jika menggunakan Android Emulator
   );
   static const String _prodBaseUrl = String.fromEnvironment(
     'API_BASE_URL_PROD',
@@ -21,6 +21,16 @@ class ApiService {
       return _prodBaseUrl;
     }
     return _devBaseUrl;
+  }
+
+  static int parseIntValue(dynamic value, {int fallback = 0}) {
+    if (value == null) return fallback;
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    final text = value.toString();
+    return int.tryParse(text) ??
+        double.tryParse(text)?.toInt() ??
+        fallback;
   }
 
   static String formatCurrency(dynamic amount) {
@@ -215,102 +225,8 @@ class ApiService {
     throw _buildException(response, data, 'Registrasi wajah gagal');
   }
 
-  Future<Map<String, dynamic>> attendanceFace({
-    required String filePath,
-    required String type,
-    required double latitude,
-    required double longitude,
-    required String sessionId,
-    required String livenessToken,
-  }) async {
-    final token = await _getToken();
-
-    if (token == null || token.isEmpty) {
-      throw Exception('Token login tidak ditemukan, silakan login ulang');
-    }
-
-    final request = http.MultipartRequest(
-      'POST',
-      Uri.parse('$baseUrl/attendance-face'),
-    );
-
-    request.headers['Accept'] = 'application/json';
-    request.headers['Authorization'] = 'Bearer $token';
-    request.headers['X-Device-Id'] = await DeviceService.getUniqueId();
-    _applyNonceHeaders(request.headers);
-    request.fields['type'] = type;
-    request.fields['latitude'] = latitude.toString();
-    request.fields['longitude'] = longitude.toString();
-    request.fields['session_id'] = sessionId;
-    request.fields['liveness_token'] = livenessToken;
-
-    request.files.add(
-      await http.MultipartFile.fromPath('face_image', filePath),
-    );
-
-    final streamedResponse = await request.send().timeout(
-      const Duration(seconds: 60),
-    );
-    final response = await http.Response.fromStream(streamedResponse);
-    final data = _decodeBody(response);
-
-    if (response.statusCode == 200) {
-      return Map<String, dynamic>.from(data);
-    }
-
-    throw _buildException(response, data, 'Absensi gagal');
-  }
-
-  Future<Map<String, dynamic>> getFaceLivenessStatus() async {
-    final response = await http
-        .get(
-          Uri.parse('$baseUrl/face/liveness/status'),
-          headers: await _authHeaders(),
-        )
-        .timeout(const Duration(seconds: 10));
-
-    final data = _decodeBody(response);
-
-    if (response.statusCode >= 200 && response.statusCode < 300) {
-      return Map<String, dynamic>.from(data as Map);
-    }
-
-    throw _buildException(response, data, 'Gagal mengambil status liveness');
-  }
-
-  Future<Map<String, dynamic>> submitFaceLivenessFrame({
-    required String filePath,
-  }) async {
-    final token = await _getToken();
-    if (token == null || token.isEmpty) {
-      throw Exception('Token login tidak ditemukan, silakan login ulang');
-    }
-
-    final request = http.MultipartRequest(
-      'POST',
-      Uri.parse('$baseUrl/face/liveness/frame'),
-    );
-    request.headers['Accept'] = 'application/json';
-    request.headers['Authorization'] = 'Bearer $token';
-    request.headers['X-Device-Id'] = await DeviceService.getUniqueId();
-    _applyNonceHeaders(request.headers);
-    request.files.add(
-      await http.MultipartFile.fromPath('face_image', filePath),
-    );
-
-    final streamedResponse = await request.send().timeout(
-      const Duration(seconds: 15),
-    );
-    final response = await http.Response.fromStream(streamedResponse);
-    final data = _decodeBody(response);
-
-    if (response.statusCode >= 200 && response.statusCode < 300) {
-      return Map<String, dynamic>.from(data as Map);
-    }
-
-    throw _buildException(response, data, 'Gagal memproses frame liveness');
-  }
-
+  /// Memulai sesi liveness baru di server (opsional — hanya untuk
+  /// mendapatkan session_id; deteksi liveness dilakukan on-device).
   Future<Map<String, dynamic>> resetFaceLiveness() async {
     final response = await http
         .post(

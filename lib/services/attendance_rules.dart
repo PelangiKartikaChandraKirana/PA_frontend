@@ -208,19 +208,6 @@ class AttendanceRules {
     return 'masuk';
   }
 
-  static bool _between(
-    int current,
-    int startHour,
-    int startMinute,
-    int endHour,
-    int endMinute,
-  ) {
-    final start = startHour * 60 + startMinute;
-    final end = endHour * 60 + endMinute;
-    return current >= start && current <= end;
-  }
-
-
   static _ScheduleEntry? _scheduleForWeekday(int weekday, DateTime now) {
     for (final item in _scheduleEntries) {
       if (item.dayOfWeek != weekday) continue;

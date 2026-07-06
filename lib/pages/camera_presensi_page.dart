@@ -1,64 +1,65 @@
 import 'dart:async';
 import 'dart:io';
- 
+
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
 import 'package:google_fonts/google_fonts.dart';
 import 'package:geolocator/geolocator.dart';
- 
- 
+
 import '../services/api_service.dart';
 import '../services/attendance_rules.dart';
 import '../services/attendance_service.dart';
+import '../services/liveness_detector.dart';
 import '../services/server_time_service.dart';
 import '../services/geofence_service.dart';
- 
+
 class CameraPresensiPage extends StatefulWidget {
   final bool isBypass;
- 
+
   const CameraPresensiPage({super.key, this.isBypass = false});
- 
+
   @override
   State<CameraPresensiPage> createState() => _CameraPresensiPageState();
 }
- 
+
 class _CameraPresensiPageState extends State<CameraPresensiPage>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   CameraController? _cameraController;
- 
+
   bool _isInitialized = false;
   bool _isProcessingAttendance = false;
   bool _isPreparingCamera = false;
   bool _attendanceSent = false;
   bool _isPageClosing = false;
-  bool _isUploadingFrame = false;
- 
+
   AttendanceMode _attendanceMode = AttendanceMode.outsideHours;
   String _statusText = 'Menunggu instruksi...';
   bool _showInstructions = true;
- 
-  Timer? _livenessTimer;
+
+  // Liveness dideteksi on-device (ML Kit): wajah -> kedip -> geleng.
+  final LivenessDetector _livenessDetector = LivenessDetector();
+  bool _isStreaming = false;
+  DateTime _lastFrameAt = DateTime.fromMillisecondsSinceEpoch(0);
   String? _activeSessionId;
-  String? _activeLivenessToken;
   bool _livenessValid = false;
   int _currentStep = 0;
- 
+
   late final AnimationController _pulseController;
- 
+
   bool get _effectiveBypass => widget.isBypass && !kReleaseMode;
- 
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
- 
+
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 2),
     )..repeat(reverse: true);
- 
+
     unawaited(AttendanceRules.syncSchedulesFromApi(force: true));
     unawaited(ServerTimeService.syncOffset(force: true).then((_) {
       if (mounted && !_isPageClosing) {
@@ -67,47 +68,49 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
     }));
     _refreshAttendanceMode();
   }
- 
+
   Future<void> _initCamera() async {
     if (_cameraController?.value.isInitialized == true) {
       return;
     }
- 
+
     setState(() {
       _isPreparingCamera = true;
     });
- 
+
     try {
       final cameras = await availableCameras();
       if (cameras.isEmpty) {
         throw Exception('Kamera tidak ditemukan');
       }
- 
+
       final frontCamera = cameras.firstWhere(
         (c) => c.lensDirection == CameraLensDirection.front,
         orElse: () => cameras.first,
       );
- 
+
+      // nv21 (Android) / bgra8888 (iOS) adalah format satu-plane yang
+      // dibutuhkan ML Kit untuk deteksi wajah dari image stream.
       final controller = CameraController(
         frontCamera,
         ResolutionPreset.medium,
         enableAudio: false,
         imageFormatGroup: Platform.isAndroid
-            ? ImageFormatGroup.yuv420
+            ? ImageFormatGroup.nv21
             : ImageFormatGroup.bgra8888,
       );
- 
+
       _cameraController = controller;
- 
+
       await controller.initialize();
- 
+
       if (!mounted || _isPageClosing) {
         unawaited(controller.dispose());
         return;
       }
- 
+
       await controller.setFlashMode(FlashMode.off);
- 
+
       setState(() {
         _isInitialized = true;
       });
@@ -126,7 +129,7 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
       }
     }
   }
- 
+
   Future<void> _startVerification() async {
     setState(() {
       _showInstructions = false;
@@ -134,7 +137,7 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
       _livenessValid = false;
       _currentStep = 0;
     });
- 
+
     try {
       // Pre-check geofencing di sisi client. Validasi final tetap
       // dilakukan di server saat submit, karena koordinat dari device
@@ -147,14 +150,14 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
               geofenceConfig['radius_meters']?.toString() ?? '',
             ) ??
             100.0;
- 
+
         if (opdLat != null && opdLng != null) {
           final geofenceResult = await GeofenceService.checkWithinArea(
             opdLatitude: opdLat,
             opdLongitude: opdLng,
             radiusMeters: radius,
           );
- 
+
           if (!geofenceResult.isWithinArea) {
             final distanceText =
                 geofenceResult.distanceMeters.toStringAsFixed(0);
@@ -174,37 +177,43 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
         // biarkan validasi final tetap ditangani server.
         debugPrint('Geofence pre-check dilewati: $e');
       }
- 
+
       if (!mounted || _isPageClosing) return;
- 
+
       setState(() {
         _statusText = 'Menyiapkan kamera HP...';
       });
- 
+
       await _initCamera();
- 
+
       if (!mounted || _isPageClosing) return;
- 
-      setState(() {
-        _statusText = 'Menghubungkan ke server liveness...';
-      });
- 
-      final resetResponse = await ApiService().resetFaceLiveness();
-      _activeSessionId = resetResponse['session_id'];
- 
-      _startLivenessTimer();
+
+      // Session id server bersifat opsional untuk liveness lokal.
+      // Kalau endpoint tidak tersedia, verifikasi tetap berjalan dan
+      // validasi final dilakukan server saat submit absensi.
+      try {
+        final resetResponse = await ApiService().resetFaceLiveness();
+        _activeSessionId = resetResponse['session_id']?.toString();
+      } catch (e) {
+        debugPrint('Reset sesi liveness dilewati: $e');
+        _activeSessionId = null;
+      }
+
+      if (!mounted || _isPageClosing) return;
+
+      await _startLivenessStream();
     } catch (e) {
       if (!mounted || _isPageClosing) return;
- 
+
       final isOutsideArea = e.toString().contains('luar area');
- 
+
       setState(() {
         _showInstructions = true;
         _statusText = isOutsideArea
             ? 'Di luar area presensi'
             : 'Gagal memulai liveness: $e';
       });
- 
+
       showDialog(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -221,65 +230,85 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
       );
     }
   }
- 
-  void _startLivenessTimer() {
-    _livenessTimer?.cancel();
-    _livenessTimer = Timer.periodic(const Duration(milliseconds: 700), (timer) {
-      _processLivenessFrame();
-    });
+
+  Future<void> _startLivenessStream() async {
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) {
+      throw Exception('Kamera belum siap untuk verifikasi wajah.');
+    }
+    if (_isStreaming || controller.value.isStreamingImages) return;
+
+    _livenessDetector.reset();
+    _isStreaming = true;
+
+    if (mounted && !_isPageClosing) {
+      setState(() {
+        _statusText = 'Posisikan wajah di dalam lingkaran';
+      });
+    }
+
+    await controller.startImageStream(_onCameraFrame);
   }
- 
-  Future<void> _processLivenessFrame() async {
-    if (_isUploadingFrame ||
+
+  Future<void> _stopLivenessStream() async {
+    _isStreaming = false;
+    final controller = _cameraController;
+    if (controller != null &&
+        controller.value.isInitialized &&
+        controller.value.isStreamingImages) {
+      try {
+        await controller.stopImageStream();
+      } catch (e) {
+        debugPrint('Gagal menghentikan stream kamera: $e');
+      }
+    }
+  }
+
+  Future<void> _onCameraFrame(CameraImage image) async {
+    if (!_isStreaming ||
         _isPageClosing ||
         _livenessValid ||
         _attendanceSent ||
         _isProcessingAttendance) {
       return;
     }
- 
-    _isUploadingFrame = true;
+
+    // Batasi ~4 frame/detik supaya deteksi tetap ringan.
+    final now = DateTime.now();
+    if (now.difference(_lastFrameAt).inMilliseconds < 250) return;
+    _lastFrameAt = now;
+
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) return;
+
     try {
-      if (_cameraController == null ||
-          !_cameraController!.value.isInitialized) {
+      final result = await _livenessDetector.processFrame(
+        image,
+        controller.description,
+        controller.value.deviceOrientation,
+      );
+
+      if (result == null || !mounted || _isPageClosing || _livenessValid) {
         return;
       }
- 
-      final capture = await _cameraController!.takePicture();
- 
-      final response = await ApiService().submitFaceLivenessFrame(
-        filePath: capture.path,
-      );
- 
-      if (!mounted || _isPageClosing || _livenessValid) return;
- 
+
       setState(() {
-        _statusText = response['status'] ?? 'Memeriksa liveness...';
-        _currentStep = response['step'] ?? 0;
- 
-        if (response['warning'] != null &&
-            response['warning'].toString().isNotEmpty) {
-          _statusText = response['warning'];
-        }
- 
-        if (response['valid'] == true) {
+        _currentStep = LivenessStep.values.indexOf(result.step);
+        _statusText = result.warning ?? result.instruction;
+        if (result.isDone) {
           _livenessValid = true;
-          _activeLivenessToken = response['liveness_token'];
-          _statusText = 'Liveness berhasil diverifikasi!';
-          _livenessTimer?.cancel();
- 
-          unawaited(_captureAndSubmit());
         }
       });
+
+      if (result.isDone) {
+        await _stopLivenessStream();
+        unawaited(_captureAndSubmit());
+      }
     } catch (e) {
       debugPrint('Liveness frame error: $e');
-    } finally {
-      if (mounted && !_isPageClosing) {
-        _isUploadingFrame = false;
-      }
     }
   }
- 
+
   void _refreshAttendanceMode() {
     // Pakai waktu server (bukan jam device) untuk mencegah manipulasi
     // waktu (device time tampering) saat menentukan mode presensi.
@@ -287,14 +316,14 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
         ? ServerTimeService.now()
         : DateTime.now();
     _attendanceMode = AttendanceRules.getAttendanceMode(now);
- 
+
     if (_effectiveBypass && _attendanceMode == AttendanceMode.outsideHours) {
       final hour = now.hour;
       _attendanceMode = (hour < 15)
           ? AttendanceMode.checkIn
           : AttendanceMode.checkOut;
     }
- 
+
     if (_attendanceMode == AttendanceMode.outsideHours) {
       _statusText = _effectiveBypass
           ? 'Mode dev aktif. Arahkan wajah ke kamera.'
@@ -305,109 +334,121 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
           : 'Arahkan wajah ke kamera untuk memulai absensi otomatis';
     }
   }
- 
+
   Future<void> _captureAndSubmit() async {
     if (_isProcessingAttendance || _attendanceSent || _isPageClosing) {
       return;
     }
- 
+
     _isProcessingAttendance = true;
+    File? captureFile;
+    File? compressedFile;
     try {
-          LocationPermission permission = await Geolocator.checkPermission();
- 
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-    }
- 
-    if (permission == LocationPermission.denied) {
-      throw Exception('Izin lokasi ditolak');
-    }
- 
-    if (permission == LocationPermission.deniedForever) {
-      throw Exception('Izin lokasi ditolak permanen');
-    }
- 
-    Position position = await Geolocator.getCurrentPosition(
-      locationSettings: const LocationSettings(
-      accuracy: LocationAccuracy.high,
-      ),
-    );
- 
-    double latitude = position.latitude;
-    double longitude = position.longitude;
- 
-    print('LAT: $latitude');
-    print('LNG: $longitude');
- 
+      if (mounted) {
+        setState(() {
+          _statusText = 'Mengambil lokasi Anda...';
+        });
+      }
+
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) {
+        throw Exception('GPS tidak aktif. Mohon aktifkan layanan lokasi.');
+      }
+
+      LocationPermission permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        throw Exception(
+          'Izin lokasi ditolak. Mohon izinkan akses lokasi di pengaturan.',
+        );
+      }
+
+      final position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 15),
+        ),
+      );
+
       if (mounted) {
         setState(() {
           _statusText = 'Mengambil foto absensi...';
         });
       }
- 
-      if (_cameraController == null ||
-          !_cameraController!.value.isInitialized) {
+
+      final controller = _cameraController;
+      if (controller == null || !controller.value.isInitialized) {
         throw Exception('Kamera belum siap untuk mengambil foto absensi.');
       }
- 
-      final capture = await _cameraController!.takePicture();
- 
+      if (controller.value.isStreamingImages) {
+        await controller.stopImageStream();
+      }
+
+      final capture = await controller.takePicture();
+      captureFile = File(capture.path);
+
       if (mounted) {
         setState(() {
           _statusText = 'Memampatkan ukuran foto...';
         });
       }
- 
-      final bytes = await File(capture.path).readAsBytes();
+
+      final bytes = await captureFile.readAsBytes();
       final decodedImage = img.decodeImage(bytes);
-      File tempFile = File(capture.path);
+      File uploadFile = captureFile;
       if (decodedImage != null) {
+        final isLandscape = decodedImage.width > decodedImage.height;
         final resizedImage = img.copyResize(
           decodedImage,
-          width: decodedImage.width > decodedImage.height ? 600 : 0,
-          height: decodedImage.height >= decodedImage.width ? 600 : 0,
+          width: isLandscape ? 600 : null,
+          height: isLandscape ? null : 600,
         );
         final compressedBytes = img.encodeJpg(resizedImage, quality: 70);
-        tempFile = File(capture.path.replaceAll('.jpg', '_compressed.jpg'))
-          ..writeAsBytesSync(compressedBytes);
+        compressedFile = File(
+          capture.path.replaceAll('.jpg', '_compressed.jpg'),
+        )..writeAsBytesSync(compressedBytes);
+        uploadFile = compressedFile;
       }
- 
+
       if (mounted) {
         setState(() {
           _statusText = 'Mengirim data absensi ke server...';
         });
       }
- 
+
       final response = await AttendanceService.submitAttendance(
         mode: AttendanceRules.getModeValue(_attendanceMode),
-        imageFile: tempFile,
-        latitude: latitude,
-        longitude: longitude,
+        imageFile: uploadFile,
+        latitude: position.latitude,
+        longitude: position.longitude,
         sessionId: _activeSessionId ?? '',
-        livenessToken: _activeLivenessToken ?? '',
+        livenessToken: '',
         debugMode: _effectiveBypass,
         localLiveness: true,
       );
- 
+
       if (!mounted || _isPageClosing) {
         return;
       }
- 
+
       if (response.success) {
         setState(() {
           _attendanceSent = true;
           _statusText = response.message;
         });
- 
+
         await Future.delayed(const Duration(milliseconds: 500));
- 
+
         if (!mounted || _isPageClosing) {
           return;
         }
- 
+
         _isPageClosing = true;
         _isInitialized = false;
- 
+
         if (Navigator.canPop(context)) {
           Navigator.pop(context, true);
         }
@@ -416,7 +457,7 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
       }
     } catch (e) {
       if (!mounted || _isPageClosing) return;
- 
+
       showDialog(
         context: context,
         barrierDismissible: false,
@@ -436,8 +477,10 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
                 if (!_isPageClosing) {
                   setState(() {
                     _livenessValid = false;
+                    _currentStep = 0;
                   });
-                  _startLivenessTimer(); // Coba liveness lagi
+                  // Ulangi seluruh tantangan liveness dari awal.
+                  unawaited(_startLivenessStream().catchError((_) {}));
                 }
               },
               child: const Text(
@@ -451,45 +494,59 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
           ],
         ),
       );
- 
+
       setState(() {
         _statusText = 'Tertunda: $e';
       });
     } finally {
       _isProcessingAttendance = false;
+      for (final file in [captureFile, compressedFile]) {
+        if (file != null && file.existsSync()) {
+          try {
+            file.deleteSync();
+          } catch (_) {}
+        }
+      }
     }
   }
- 
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_isPageClosing) {
       return;
     }
- 
+
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused) {
-      _livenessTimer?.cancel();
+      _isStreaming = false;
       final controller = _cameraController;
       _cameraController = null;
       _isInitialized = false;
       if (controller != null) {
         unawaited(controller.dispose());
       }
-    } else if (state == AppLifecycleState.resumed && !_showInstructions) {
+    } else if (state == AppLifecycleState.resumed &&
+        !_showInstructions &&
+        !_attendanceSent &&
+        !_isProcessingAttendance) {
       unawaited(
-        _initCamera()
-            .then((_) {
-              _startLivenessTimer();
-            })
-            .catchError((_) {}),
+        _initCamera().then((_) {
+          if (mounted && !_isPageClosing && !_livenessValid) {
+            setState(() {
+              _currentStep = 0;
+            });
+            return _startLivenessStream();
+          }
+          return null;
+        }).catchError((_) {}),
       );
     }
   }
- 
+
   @override
   void dispose() {
     _isPageClosing = true;
-    _livenessTimer?.cancel();
+    _isStreaming = false;
     WidgetsBinding.instance.removeObserver(this);
     _pulseController.dispose();
     final controller = _cameraController;
@@ -497,9 +554,10 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
     if (controller != null) {
       unawaited(controller.dispose());
     }
+    unawaited(_livenessDetector.dispose());
     super.dispose();
   }
- 
+
   double _progressValue() {
     if (_attendanceSent || _livenessValid) {
       return 1.0;
@@ -511,11 +569,11 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
       return 0.15;
     }
     if (_currentStep > 0) {
-      return 0.25 + (_currentStep * 0.25);
+      return 0.2 + (_currentStep * 0.18);
     }
     return 0.18;
   }
- 
+
   Color _guideColor() {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     if (_attendanceSent || _livenessValid) {
@@ -529,7 +587,7 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
     }
     return isDark ? const Color(0xFFA78BFA) : const Color(0xFF7C3AED);
   }
- 
+
   IconData _statusIcon() {
     if (_attendanceSent || _livenessValid) {
       return Icons.check_circle;
@@ -542,7 +600,7 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
     }
     return Icons.face_retouching_natural;
   }
- 
+
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
@@ -551,11 +609,11 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
     final primaryColor = isDark
         ? const Color(0xFFA78BFA)
         : const Color(0xFF0A2647);
- 
+
     if (_showInstructions) {
       return _buildInstructionScreen(colorScheme);
     }
- 
+
     return Scaffold(
       backgroundColor: bgColor,
       appBar: AppBar(
@@ -641,11 +699,11 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
             ),
     );
   }
- 
+
   Widget _buildCameraCircle() {
     final circleSize = MediaQuery.of(context).size.width * 0.74;
     final controller = _cameraController;
- 
+
     return SizedBox(
       width: circleSize,
       height: circleSize,
@@ -674,7 +732,7 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
               final pulse = _attendanceMode == AttendanceMode.outsideHours
                   ? 1.0
                   : 1.0 + (_pulseController.value * 0.015);
- 
+
               return Transform.scale(
                 scale: pulse,
                 child: CustomPaint(
@@ -692,11 +750,11 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
       ),
     );
   }
- 
+
   Widget _buildBottomStatus() {
     final colorScheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
- 
+
     final bgColor = _attendanceSent || _livenessValid
         ? (isDark ? const Color(0xFF064E3B) : const Color(0xFFECFDF5))
         : _attendanceMode == AttendanceMode.outsideHours
@@ -704,7 +762,7 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
         : _isProcessingAttendance
         ? (isDark ? const Color(0xFF2E1065) : const Color(0xFFF5F3FF))
         : colorScheme.surfaceContainerHighest;
- 
+
     final iconColor = _attendanceSent || _livenessValid
         ? (isDark ? const Color(0xFF34D399) : const Color(0xFF16A34A))
         : _attendanceMode == AttendanceMode.outsideHours
@@ -712,7 +770,7 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
         : _isProcessingAttendance
         ? (isDark ? const Color(0xFFA78BFA) : const Color(0xFF7C3AED))
         : colorScheme.onSurfaceVariant;
- 
+
     return AnimatedContainer(
       duration: const Duration(milliseconds: 250),
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
@@ -740,14 +798,14 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
       ),
     );
   }
- 
+
   Widget _buildInstructionScreen(ColorScheme colorScheme) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final primaryColor = isDark
         ? const Color(0xFFA78BFA)
         : const Color(0xFF0A2647);
     final bgColor = isDark ? const Color(0xFF0F172A) : Colors.white;
- 
+
     return Scaffold(
       backgroundColor: bgColor,
       body: Stack(
@@ -915,7 +973,7 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
       ),
     );
   }
- 
+
   Widget _buildInstructionItem(
     IconData icon,
     String text,
@@ -925,7 +983,7 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
     final primaryColor = isDark
         ? const Color(0xFFA78BFA)
         : const Color(0xFF0A2647);
- 
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 24),
       child: Row(
@@ -977,18 +1035,18 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
     );
   }
 }
- 
+
 class _ProgressArcPainter extends CustomPainter {
   final Color color;
   final Color backgroundColor;
   final double progress;
- 
+
   _ProgressArcPainter({
     required this.color,
     required this.backgroundColor,
     required this.progress,
   });
- 
+
   @override
   void paint(Canvas canvas, Size size) {
     const strokeWidth = 14.0;
@@ -996,22 +1054,22 @@ class _ProgressArcPainter extends CustomPainter {
         (size.width < size.height ? size.width : size.height) / 2 -
         strokeWidth / 2;
     final center = Offset(size.width / 2, size.height / 2);
- 
+
     final backgroundPaint = Paint()
       ..color = backgroundColor
       ..strokeWidth = strokeWidth
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round;
- 
+
     final activePaint = Paint()
       ..color = color
       ..strokeWidth = strokeWidth
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round;
- 
+
     const startAngle = -1.5708 + 0.12;
     const totalSweep = 3.14159 * 1.76;
- 
+
     canvas.drawArc(
       Rect.fromCircle(center: center, radius: radius),
       startAngle,
@@ -1019,7 +1077,7 @@ class _ProgressArcPainter extends CustomPainter {
       false,
       backgroundPaint,
     );
- 
+
     canvas.drawArc(
       Rect.fromCircle(center: center, radius: radius),
       startAngle,
@@ -1028,7 +1086,7 @@ class _ProgressArcPainter extends CustomPainter {
       activePaint,
     );
   }
- 
+
   @override
   bool shouldRepaint(covariant _ProgressArcPainter oldDelegate) {
     return oldDelegate.color != color ||

@@ -634,39 +634,6 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  Widget _buildDecorativeFooter(bool isDark) {
-    return Center(
-      child: Column(
-        children: [
-          Container(
-            width: 40,
-            height: 2,
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors: [
-                  Colors.transparent,
-                  (isDark ? Colors.cyanAccent : Colors.blueAccent).withOpacity(0.3),
-                  Colors.transparent,
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-          const SizedBox(height: 16),
-          Text(
-            'SIAPMAN v2.0',
-            style: GoogleFonts.outfit(
-              fontSize: 10,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 2,
-              color: isDark ? Colors.white10 : Colors.black12,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   void _showWarning(BuildContext context, String title, String message) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     showDialog(

@@ -57,7 +57,7 @@ class _LoginPageState extends State<LoginPage> {
       await prefs.setString('status', user?['status']?.toString() ?? '');
       await prefs.setInt(
         'tpp_allowance',
-        (user?['tpp_allowance'] as num?)?.toInt() ?? 0,
+        ApiService.parseIntValue(user?['tpp_allowance']),
       );
 
       if (!mounted) return;

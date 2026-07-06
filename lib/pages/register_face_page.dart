@@ -1,7 +1,11 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 
 import '../services/api_service.dart';
+import '../services/liveness_detector.dart';
 
 class RegisterFacePage extends StatefulWidget {
   const RegisterFacePage({super.key});
@@ -10,17 +14,26 @@ class RegisterFacePage extends StatefulWidget {
   State<RegisterFacePage> createState() => _RegisterFacePageState();
 }
 
-class _RegisterFacePageState extends State<RegisterFacePage> {
+class _RegisterFacePageState extends State<RegisterFacePage>
+    with WidgetsBindingObserver {
   CameraController? _controller;
   bool _isCameraReady = false;
   bool _isLoading = false;
   String _errorMessage = '';
+
+  // Liveness on-device: wajah harus lolos tantangan kedip + geleng
+  // sebelum foto pendaftaran bisa diambil (mencegah daftar pakai foto).
+  final LivenessDetector _livenessDetector = LivenessDetector();
+  bool _livenessPassed = false;
+  String _livenessInstruction = 'Posisikan wajah pada lingkaran';
+  DateTime _lastFrameAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   final ApiService _apiService = ApiService();
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initCamera();
   }
 
@@ -45,11 +58,23 @@ class _RegisterFacePageState extends State<RegisterFacePage> {
         camera,
         ResolutionPreset.medium,
         enableAudio: false,
+        imageFormatGroup: Platform.isAndroid
+            ? ImageFormatGroup.nv21
+            : ImageFormatGroup.bgra8888,
       );
 
       await _controller!.initialize();
       // Matikan flash agar tidak menyala saat ambil foto wajah
       await _controller!.setFlashMode(FlashMode.off);
+
+      if (!mounted) {
+        unawaited(_controller?.dispose());
+        return;
+      }
+
+      _livenessDetector.reset();
+      _livenessPassed = false;
+      await _controller!.startImageStream(_onCameraFrame);
 
       if (!mounted) return;
       setState(() {
@@ -64,9 +89,48 @@ class _RegisterFacePageState extends State<RegisterFacePage> {
     }
   }
 
+  Future<void> _onCameraFrame(CameraImage image) async {
+    if (_livenessPassed || _isLoading || !mounted) return;
+
+    // Batasi ~4 frame/detik supaya deteksi tetap ringan.
+    final now = DateTime.now();
+    if (now.difference(_lastFrameAt).inMilliseconds < 250) return;
+    _lastFrameAt = now;
+
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+
+    try {
+      final result = await _livenessDetector.processFrame(
+        image,
+        controller.description,
+        controller.value.deviceOrientation,
+      );
+
+      if (result == null || !mounted || _livenessPassed) return;
+
+      setState(() {
+        _livenessInstruction = result.warning ?? result.instruction;
+        if (result.isDone) {
+          _livenessPassed = true;
+          _livenessInstruction =
+              'Verifikasi berhasil! Tekan tombol untuk mendaftarkan wajah.';
+        }
+      });
+    } catch (e) {
+      debugPrint('Liveness frame error: $e');
+    }
+  }
+
   Future<void> _registerFace() async {
-    if (_controller == null || !_controller!.value.isInitialized) {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) {
       _showMessage('Kamera belum siap');
+      return;
+    }
+
+    if (!_livenessPassed) {
+      _showMessage('Selesaikan verifikasi liveness terlebih dahulu');
       return;
     }
 
@@ -76,8 +140,14 @@ class _RegisterFacePageState extends State<RegisterFacePage> {
       _isLoading = true;
     });
 
+    File? captureFile;
     try {
-      final image = await _controller!.takePicture();
+      if (controller.value.isStreamingImages) {
+        await controller.stopImageStream();
+      }
+
+      final image = await controller.takePicture();
+      captureFile = File(image.path);
 
       final result = await _apiService.registerFace(
         filePath: image.path,
@@ -97,7 +167,22 @@ class _RegisterFacePageState extends State<RegisterFacePage> {
       _showMessage(
         e.toString().replaceFirst('Exception: ', ''),
       );
+      // Ulangi verifikasi liveness sebelum percobaan berikutnya.
+      setState(() {
+        _livenessPassed = false;
+        _livenessInstruction = 'Posisikan wajah pada lingkaran';
+      });
+      _livenessDetector.reset();
+      if (controller.value.isInitialized &&
+          !controller.value.isStreamingImages) {
+        unawaited(controller.startImageStream(_onCameraFrame));
+      }
     } finally {
+      if (captureFile != null && captureFile.existsSync()) {
+        try {
+          captureFile.deleteSync();
+        } catch (_) {}
+      }
       if (mounted) {
         setState(() {
           _isLoading = false;
@@ -110,6 +195,21 @@ class _RegisterFacePageState extends State<RegisterFacePage> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message)),
     );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      final controller = _controller;
+      _controller = null;
+      _isCameraReady = false;
+      if (controller != null) {
+        unawaited(controller.dispose());
+      }
+    } else if (state == AppLifecycleState.resumed && !_isLoading) {
+      unawaited(_initCamera());
+    }
   }
 
   Widget _buildBody() {
@@ -167,7 +267,7 @@ class _RegisterFacePageState extends State<RegisterFacePage> {
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               border: Border.all(
-                color: colorScheme.primary,
+                color: _livenessPassed ? Colors.greenAccent : colorScheme.primary,
                 width: 4,
               ),
             ),
@@ -183,10 +283,10 @@ class _RegisterFacePageState extends State<RegisterFacePage> {
               color: Colors.black54,
               borderRadius: BorderRadius.circular(12),
             ),
-            child: const Text(
-              'Posisikan wajah pada lingkaran untuk pendaftaran',
+            child: Text(
+              _livenessInstruction,
               textAlign: TextAlign.center,
-              style: TextStyle(
+              style: const TextStyle(
                 color: Colors.white,
                 fontSize: 14,
               ),
@@ -198,7 +298,7 @@ class _RegisterFacePageState extends State<RegisterFacePage> {
           left: 16,
           right: 16,
           child: ElevatedButton(
-            onPressed: _isLoading ? null : _registerFace,
+            onPressed: (_isLoading || !_livenessPassed) ? null : _registerFace,
             style: ElevatedButton.styleFrom(
               backgroundColor: colorScheme.primary,
               foregroundColor: colorScheme.onPrimary,
@@ -216,9 +316,11 @@ class _RegisterFacePageState extends State<RegisterFacePage> {
                       color: colorScheme.onPrimary,
                     ),
                   )
-                : const Text(
-                    'Daftarkan Wajah',
-                    style: TextStyle(
+                : Text(
+                    _livenessPassed
+                        ? 'Daftarkan Wajah'
+                        : 'Selesaikan Verifikasi Wajah',
+                    style: const TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w700,
                     ),
@@ -231,7 +333,9 @@ class _RegisterFacePageState extends State<RegisterFacePage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _controller?.dispose();
+    unawaited(_livenessDetector.dispose());
     super.dispose();
   }
 
