@@ -9,11 +9,11 @@ import 'package:siapman_baru/services/device_service.dart';
 class ApiService {
   static const String _devBaseUrl = String.fromEnvironment(
     'API_BASE_URL_DEV',
-    defaultValue: 'https://siapman.aminssmile.my.id/api', // Ganti dengan http://10.0.2.2:8000/api jika menggunakan Android Emulator
+    defaultValue: 'https://pelangi.fun/api', // Ganti dengan http://10.0.2.2:8000/api jika menggunakan Android Emulator
   );
   static const String _prodBaseUrl = String.fromEnvironment(
     'API_BASE_URL_PROD',
-    defaultValue: '',
+    defaultValue: 'https://pelangi.fun/api',
   );
 
   static String get baseUrl {
