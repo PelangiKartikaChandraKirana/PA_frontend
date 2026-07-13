@@ -358,8 +358,6 @@ class _DashboardPageState extends State<DashboardPage> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           const SizedBox(height: 20),
-                          _buildPremiumClockCard(isDark),
-                          const SizedBox(height: 32),
                           _buildSectionTitle('Layanan Utama', isDark),
                           const SizedBox(height: 20),
                         ],

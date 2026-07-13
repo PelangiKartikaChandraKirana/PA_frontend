@@ -268,17 +268,6 @@ class _RiwayatKehadiranPageState extends State<RiwayatKehadiranPage>
         ),
         child: Stack(
           children: [
-            // Batik Watermark Background
-            Positioned.fill(
-              child: Opacity(
-                opacity: isDark ? 0.04 : 0.15,
-                child: Image.asset(
-                  'assets/images/batik_pattern.png', 
-                  fit: BoxFit.cover,
-                  color: isDark ? null : Colors.blueGrey.withOpacity(0.12),
-                ),
-              ),
-            ),
             RefreshIndicator(
               color: isDark ? Colors.cyanAccent : const Color(0xFF2563EB),
               backgroundColor: isDark ? const Color(0xFF1E293B) : Colors.white,

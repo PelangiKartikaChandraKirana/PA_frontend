@@ -175,17 +175,6 @@ class _LaporanBulananPageState extends State<LaporanBulananPage> {
         ),
         child: Stack(
           children: [
-            // Batik Watermark Background
-            Positioned.fill(
-              child: Opacity(
-                opacity: isDark ? 0.04 : 0.15,
-                child: Image.asset(
-                  'assets/images/batik_pattern.png', 
-                  fit: BoxFit.cover,
-                  color: isDark ? null : Colors.blueGrey.withOpacity(0.12),
-                ),
-              ),
-            ),
             Column(
               children: [
                 _buildSelectionPanel(isDark),
