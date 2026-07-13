@@ -31,10 +31,17 @@ class _DashboardPageState extends State<DashboardPage> {
   String userName = 'Pengguna';
   String userNip = '-';
 
+  // Ringkasan "Hari Kerja / Hadir / Izin-Alpha" dari endpoint /dashboard.
+  int _hariKerja = 0;
+  int _hadir = 0;
+  int _izinAlpha = 0;
+  bool _isLoadingStats = true;
+
   @override
   void initState() {
     super.initState();
     _loadUser();
+    _loadDashboardStats();
 
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
@@ -53,6 +60,43 @@ class _DashboardPageState extends State<DashboardPage> {
           prefs.getString('name') ?? prefs.getString('user_name') ?? 'Pengguna';
       userNip = prefs.getString('nip') ?? prefs.getString('user_nip') ?? '-';
     });
+  }
+
+  Future<void> _loadDashboardStats() async {
+    try {
+      final result = await ApiService().getDashboard();
+
+      // Payload bisa dibungkus di 'data', atau flat langsung di root.
+      final Map<dynamic, dynamic> data =
+          (result['data'] is Map) ? result['data'] as Map : result;
+
+      // NOTE: nama field di bawah ini masih tebakan (belum ada contoh
+      // response asli dari endpoint /dashboard). Kalau field BE-nya beda,
+      // tinggal sesuaikan key yang dicari di masing-masing baris ini.
+      final hariKerja = data['hari_kerja'] ??
+          data['working_days'] ??
+          data['total_hari_kerja'];
+      final hadir = data['hadir'] ?? data['present'] ?? data['total_hadir'];
+      final izinAlpha = data['izin_alpha'] ??
+          data['izin'] ??
+          data['alpha'] ??
+          data['total_izin_alpha'];
+
+      if (!mounted) return;
+      setState(() {
+        _hariKerja = ApiService.parseIntValue(hariKerja);
+        _hadir = ApiService.parseIntValue(hadir);
+        _izinAlpha = ApiService.parseIntValue(izinAlpha);
+        _isLoadingStats = false;
+      });
+    } catch (e) {
+      debugPrint('Gagal memuat ringkasan dashboard: $e');
+      if (mounted) {
+        setState(() {
+          _isLoadingStats = false;
+        });
+      }
+    }
   }
 
   Future<void> _logout() async {
@@ -121,6 +165,7 @@ class _DashboardPageState extends State<DashboardPage> {
     final menus = [
       DashboardMenuItem(
         title: 'Lapor\nKehadiran',
+        subtitle: 'Absen hari ini',
         icon: Icons.qr_code_scanner_rounded,
         color: const Color(0xFF0EA5E9),
         onTap: () async {
@@ -220,42 +265,48 @@ class _DashboardPageState extends State<DashboardPage> {
       ),
       DashboardMenuItem(
         title: 'Riwayat\nAbsensi',
+        subtitle: 'Lihat histori',
         icon: Icons.history_toggle_off_rounded,
         color: const Color(0xFF8B5CF6),
         onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const RiwayatKehadiranPage())),
       ),
       DashboardMenuItem(
         title: 'Status\nKerja',
+        subtitle: 'Aktif / Nonaktif',
         icon: Icons.assignment_turned_in_rounded,
         color: const Color(0xFF10B981),
         onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const StatusKehadiranPage())),
       ),
       DashboardMenuItem(
         title: 'Laporan\nBulanan',
+        subtitle: 'Rekap per bulan',
         icon: Icons.analytics_outlined,
         color: const Color(0xFFF59E0B),
         onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LaporanBulananPage())),
       ),
       DashboardMenuItem(
         title: 'Dokumen\nKetidakhadiran',
+        subtitle: 'Upload / unduh',
         icon: Icons.description_outlined,
         color: const Color(0xFF3B82F6),
         onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const DokumenKetidakhadiranPage())),
       ),
       DashboardMenuItem(
         title: 'Laporan\nKendala',
+        subtitle: 'Laporkan masalah',
         icon: Icons.report_problem_outlined,
         color: const Color(0xFFEF4444),
         onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LaporanKendalaPage())),
       ),
-
-      DashboardMenuItem(
-        title: 'Analisis\nTPP',
-        icon: Icons.insights_rounded,
-        color: const Color(0xFFEC4899),
-        onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const ProsentasePage())),
-      ),
     ];
+
+    final tppMenu = DashboardMenuItem(
+      title: 'Analisis TPP',
+      subtitle: 'Evaluasi kinerja & tunjangan',
+      icon: Icons.insights_rounded,
+      color: const Color(0xFF10B981),
+      onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const ProsentasePage())),
+    );
 
     return Scaffold(
       backgroundColor: isDark ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC),
@@ -275,7 +326,7 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
             ),
           ),
-          // Subtle Animated-like background elements
+          // Subtle decorative glow — no watermark/pattern
           Positioned(
             top: -100,
             right: -50,
@@ -288,36 +339,13 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
             ),
           ),
-          Positioned.fill(
-            child: Opacity(
-              opacity: isDark ? 0.03 : 0.08,
-              child: Image.asset(
-                'assets/images/batik_pattern.png', 
-                fit: BoxFit.cover,
-                repeat: ImageRepeat.repeat,
-              ),
-            ),
-          ),
           
           CustomScrollView(
             physics: const BouncingScrollPhysics(),
             slivers: [
-              // Premium App Bar / Header
-              SliverAppBar(
-                expandedHeight: 120,
-                floating: false,
-                pinned: true,
-                backgroundColor: Colors.transparent,
-                elevation: 0,
-                scrolledUnderElevation: 0,
-                flexibleSpace: FlexibleSpaceBar(
-                  background: SafeArea(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
-                      child: _buildHeaderSection(theme, isDark),
-                    ),
-                  ),
-                ),
+              // Header — gradient card, matches reference design
+              SliverToBoxAdapter(
+                child: _buildHeaderSection(isDark),
               ),
 
               // Main Content
@@ -329,7 +357,7 @@ class _DashboardPageState extends State<DashboardPage> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const SizedBox(height: 10),
+                          const SizedBox(height: 20),
                           _buildPremiumClockCard(isDark),
                           const SizedBox(height: 32),
                           _buildSectionTitle('Layanan Utama', isDark),
@@ -339,10 +367,10 @@ class _DashboardPageState extends State<DashboardPage> {
                     ),
                     SliverGrid(
                       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 4,
-                        crossAxisSpacing: 12,
-                        mainAxisSpacing: 20,
-                        childAspectRatio: 0.7,
+                        crossAxisCount: 2,
+                        crossAxisSpacing: 16,
+                        mainAxisSpacing: 16,
+                        childAspectRatio: 1.02,
                       ),
                       delegate: SliverChildBuilderDelegate(
                         (context, index) => _buildModernMenuCard(menus[index], isDark),
@@ -350,7 +378,15 @@ class _DashboardPageState extends State<DashboardPage> {
                       ),
                     ),
                     SliverToBoxAdapter(
-                      child: const SizedBox(height: 80),
+                      child: Column(
+                        children: [
+                          const SizedBox(height: 16),
+                          _buildWideMenuCard(tppMenu, isDark),
+                          const SizedBox(height: 24),
+                          _buildFooterRow(isDark),
+                          const SizedBox(height: 80),
+                        ],
+                      ),
                     ),
                   ],
                 ),
@@ -362,108 +398,421 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  Widget _buildHeaderSection(ThemeData theme, bool isDark) {
-    return Row(
-      children: [
-        Container(
-          width: 52,
-          height: 52,
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(colors: [Colors.cyanAccent, Color(0xFF2563EB)]),
-            shape: BoxShape.circle,
-            border: Border.all(color: Colors.white.withOpacity(isDark ? 0.1 : 0.3), width: 2),
-            boxShadow: [
-              if (!isDark) BoxShadow(color: theme.primaryColor.withOpacity(0.1), blurRadius: 10)
-            ],
-          ),
-          child: Center(
-            child: Text(
-              userName.isNotEmpty ? userName[0].toUpperCase() : 'A',
-              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 20),
-            ),
-          ),
+  Widget _buildHeaderSection(bool isDark) {
+    final headerColors = isDark
+        ? [const Color(0xFF1E1B4B), const Color(0xFF312E81)]
+        : [const Color(0xFF2563EB), const Color(0xFF1D4ED8)];
+
+    const hariShort = ['SENIN', 'SELASA', 'RABU', 'KAMIS', 'JUMAT', 'SABTU', 'MINGGU'];
+    const bulanShort = [
+      'JAN', 'FEB', 'MAR', 'APR', 'MEI', 'JUN',
+      'JUL', 'AGU', 'SEP', 'OKT', 'NOV', 'DES',
+    ];
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(24, 0, 24, 26),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: headerColors,
         ),
-        const SizedBox(width: 16),
-        Expanded(
+        borderRadius: const BorderRadius.only(
+          bottomLeft: Radius.circular(32),
+          bottomRight: Radius.circular(32),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(isDark ? 0.3 : 0.15),
+            blurRadius: 20,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.only(top: 10),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                greeting,
-                style: TextStyle(
-                  color: isDark ? Colors.white.withOpacity(0.5) : Colors.black54, 
-                  fontSize: 13, 
-                  fontWeight: FontWeight.w600
+              Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Greeting, name, NIP + theme/logout icons
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          greeting,
+                          style: TextStyle(
+                            color: Colors.white.withOpacity(0.75),
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Consumer<ThemeManager>(
+                          builder: (context, themeManager, _) {
+                            IconData icon;
+                            if (themeManager.themeMode == ThemeMode.light) {
+                              icon = Icons.wb_sunny_rounded;
+                            } else if (themeManager.themeMode == ThemeMode.dark) {
+                              icon = Icons.nightlight_round;
+                            } else {
+                              icon = Icons.brightness_auto_rounded;
+                            }
+                            return _headerIconButton(
+                              icon: icon,
+                              tooltip: 'Ganti tampilan',
+                              onTap: () => _showThemePicker(context, themeManager, isDark),
+                            );
+                          },
+                        ),
+                        const SizedBox(width: 4),
+                        _headerIconButton(
+                          icon: Icons.logout_rounded,
+                          tooltip: 'Keluar',
+                          onTap: () => _confirmLogout(context, isDark),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      userName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.outfit(
+                        color: Colors.white,
+                        fontSize: 23,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.3,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Icon(Icons.badge_outlined, size: 14, color: Colors.white.withOpacity(0.75)),
+                        const SizedBox(width: 5),
+                        Text(
+                          'NIP. $userNip',
+                          style: TextStyle(
+                            color: Colors.white.withOpacity(0.85),
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.2,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
-              Text(
-                userName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: isDark ? Colors.white : Colors.black87, 
-                  fontSize: 20, 
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.5,
-                ),
+              const SizedBox(width: 12),
+              // Day / date / time
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    hariShort[now.weekday - 1],
+                    style: TextStyle(
+                      color: Colors.white.withOpacity(0.75),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                    textBaseline: TextBaseline.alphabetic,
+                    children: [
+                      Text(
+                        twoDigits(now.day),
+                        style: GoogleFonts.outfit(
+                          color: Colors.white,
+                          fontSize: 26,
+                          fontWeight: FontWeight.w900,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        bulanShort[now.month - 1],
+                        style: TextStyle(
+                          color: Colors.white.withOpacity(0.85),
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withOpacity(0.15),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.access_time_rounded, size: 12, color: Colors.white),
+                        const SizedBox(width: 4),
+                        Text(
+                          '${twoDigits(now.hour)}:${twoDigits(now.minute)} · ${now.year}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 2),
+            ],
+              ),
+              const SizedBox(height: 24),
+              _buildHeaderStatsRow(),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeaderStatsRow() {
+    Widget statCard(String value, String label) {
+      return Expanded(
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 16),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(20),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withOpacity(0.12),
+                blurRadius: 12,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Column(
+            children: [
+              _isLoadingStats
+                  ? const SizedBox(
+                      height: 24,
+                      width: 24,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.5,
+                        color: Color(0xFF2563EB),
+                      ),
+                    )
+                  : Text(
+                      value,
+                      style: GoogleFonts.outfit(
+                        color: const Color(0xFF0F172A),
+                        fontSize: 26,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
+              const SizedBox(height: 6),
               Text(
-                'NIP. $userNip',
-                style: TextStyle(
-                  color: isDark ? Colors.cyanAccent.withOpacity(0.5) : Colors.blueAccent.withOpacity(0.6), 
-                  fontSize: 11, 
+                label,
+                textAlign: TextAlign.center,
+                style: GoogleFonts.outfit(
+                  color: Colors.black45,
+                  fontSize: 10,
                   fontWeight: FontWeight.w700,
-                  letterSpacing: 0.2,
+                  letterSpacing: 0.5,
                 ),
               ),
             ],
           ),
         ),
-        _buildActionButtons(isDark),
+      );
+    }
+
+    return Row(
+      children: [
+        statCard('$_hariKerja', 'HARI KERJA'),
+        const SizedBox(width: 12),
+        statCard('$_hadir', 'HADIR'),
+        const SizedBox(width: 12),
+        statCard('$_izinAlpha', 'IZIN/ALPHA'),
       ],
     );
   }
 
-  Widget _buildActionButtons(bool isDark) {
-    return Row(
-      children: [
-        Consumer<ThemeManager>(
-          builder: (context, themeManager, _) {
-            IconData icon;
-            if (themeManager.themeMode == ThemeMode.light) {
-              icon = Icons.wb_sunny_rounded;
-            } else if (themeManager.themeMode == ThemeMode.dark) icon = Icons.nightlight_round;
-            else icon = Icons.brightness_auto_rounded;
-
-            return IconButton(
-              icon: Icon(icon, color: isDark ? Colors.cyanAccent.withOpacity(0.6) : Colors.blueGrey, size: 22),
-              onPressed: () => themeManager.toggleTheme(),
-            );
-          },
+  Widget _headerIconButton({
+    required IconData icon,
+    required VoidCallback onTap,
+    String? tooltip,
+  }) {
+    return Material(
+      color: Colors.white.withOpacity(0.15),
+      shape: const CircleBorder(),
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: onTap,
+        child: Tooltip(
+          message: tooltip ?? '',
+          child: Padding(
+            padding: const EdgeInsets.all(6),
+            child: Icon(icon, size: 15, color: Colors.white),
+          ),
         ),
-        PopupMenuButton<String>(
-          icon: Icon(Icons.more_vert_rounded, color: isDark ? Colors.white.withOpacity(0.4) : Colors.black26),
-          color: isDark ? const Color(0xFF1E293B) : Colors.white,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          onSelected: (v) => v == 'logout' ? _logout() : null,
-          itemBuilder: (context) => [
-            PopupMenuItem(
-              value: 'logout',
-              child: Row(
-                children: [
-                  const Icon(Icons.logout_rounded, color: Color(0xFFF43F5E), size: 18),
-                  const SizedBox(width: 12),
-                  Text(
-                    'Keluar', 
-                    style: TextStyle(color: isDark ? Colors.white : Colors.black87, fontSize: 14)
-                  ),
-                ],
-              ),
+      ),
+    );
+  }
+
+  void _confirmLogout(BuildContext context, bool isDark) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: isDark ? const Color(0xFF1E293B) : Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+        title: Row(
+          children: [
+            const Icon(Icons.logout_rounded, color: Color(0xFFF43F5E)),
+            const SizedBox(width: 12),
+            Text(
+              'Keluar',
+              style: TextStyle(color: isDark ? Colors.white : Colors.black87, fontSize: 18, fontWeight: FontWeight.w800),
             ),
           ],
         ),
-      ],
+        content: Text(
+          'Apakah kamu yakin ingin keluar dari akun ini?',
+          style: TextStyle(color: isDark ? Colors.white70 : Colors.black54, fontSize: 14),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(
+              'BATAL',
+              style: TextStyle(color: isDark ? Colors.white60 : Colors.black45, fontWeight: FontWeight.w700),
+            ),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _logout();
+            },
+            child: const Text(
+              'KELUAR',
+              style: TextStyle(color: Color(0xFFF43F5E), fontWeight: FontWeight.w900),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showThemePicker(BuildContext context, ThemeManager themeManager, bool isDark) {
+    Widget option({
+      required IconData icon,
+      required String label,
+      required ThemeMode mode,
+    }) {
+      final selected = themeManager.themeMode == mode;
+      return InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: () {
+          themeManager.setThemeMode(mode);
+          Navigator.pop(context);
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
+          margin: const EdgeInsets.only(bottom: 10),
+          decoration: BoxDecoration(
+            color: selected
+                ? (isDark ? Colors.cyanAccent.withOpacity(0.12) : const Color(0xFF2563EB).withOpacity(0.08))
+                : (isDark ? Colors.white.withOpacity(0.04) : Colors.black.withOpacity(0.03)),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: selected
+                  ? (isDark ? Colors.cyanAccent.withOpacity(0.4) : const Color(0xFF2563EB).withOpacity(0.4))
+                  : Colors.transparent,
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                icon,
+                size: 20,
+                color: selected
+                    ? (isDark ? Colors.cyanAccent : const Color(0xFF2563EB))
+                    : (isDark ? Colors.white.withOpacity(0.7) : Colors.black54),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Text(
+                  label,
+                  style: GoogleFonts.outfit(
+                    color: isDark ? Colors.white : Colors.black87,
+                    fontSize: 14,
+                    fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (selected)
+                Icon(
+                  Icons.check_circle_rounded,
+                  size: 18,
+                  color: isDark ? Colors.cyanAccent : const Color(0xFF2563EB),
+                ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: isDark ? const Color(0xFF1E293B) : Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) {
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 20),
+                  decoration: BoxDecoration(
+                    color: isDark ? Colors.white.withOpacity(0.2) : Colors.black.withOpacity(0.15),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                ),
+              ),
+              Text(
+                'Tampilan',
+                style: GoogleFonts.outfit(
+                  color: isDark ? Colors.white : Colors.black87,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 16),
+              option(icon: Icons.wb_sunny_rounded, label: 'Terang', mode: ThemeMode.light),
+              option(icon: Icons.nightlight_round, label: 'Gelap', mode: ThemeMode.dark),
+              option(icon: Icons.brightness_auto_rounded, label: 'Ikuti Sistem', mode: ThemeMode.system),
+            ],
+          ),
+        );
+      },
     );
   }
 
@@ -583,54 +932,177 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Widget _buildModernMenuCard(DashboardMenuItem item, bool isDark) {
+    final titleText = item.title.replaceAll('\n', ' ');
     return Material(
       color: Colors.transparent,
       child: InkWell(
         onTap: item.onTap,
         onLongPress: item.onLongPress,
-        borderRadius: BorderRadius.circular(20),
-        child: Column(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: isDark 
-                  ? Colors.white.withOpacity(0.04) 
-                  : Colors.white.withOpacity(0.8),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: isDark 
-                    ? Colors.white.withOpacity(0.08) 
-                    : Colors.white.withOpacity(0.5)
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(0.03),
-                    blurRadius: 10,
-                    offset: const Offset(0, 4),
-                  ),
-                ],
-              ),
-              child: Icon(item.icon, color: item.color, size: 24),
+        borderRadius: BorderRadius.circular(24),
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xFF1E293B) : Colors.white,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(
+              color: isDark ? Colors.white.withOpacity(0.06) : Colors.black.withOpacity(0.03),
             ),
-            const SizedBox(height: 8),
-            Expanded(
-              child: Text(
-                item.title,
-                textAlign: TextAlign.center,
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withOpacity(isDark ? 0.15 : 0.04),
+                blurRadius: 14,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: item.color.withOpacity(isDark ? 0.18 : 0.12),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Icon(item.icon, color: item.color, size: 22),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                titleText,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: GoogleFonts.outfit(
-                  color: isDark ? Colors.white.withOpacity(0.8) : Colors.black87,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                  height: 1.2,
+                  color: isDark ? Colors.white : Colors.black87,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w800,
+                  height: 1.15,
                 ),
+              ),
+              if (item.subtitle.isNotEmpty) ...[
+                const SizedBox(height: 2),
+                Text(
+                  item.subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.outfit(
+                    color: isDark ? Colors.white.withOpacity(0.55) : Colors.black45,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWideMenuCard(DashboardMenuItem item, bool isDark) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: item.onTap,
+        borderRadius: BorderRadius.circular(24),
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xFF1E293B) : Colors.white,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(
+              color: isDark ? Colors.white.withOpacity(0.06) : Colors.black.withOpacity(0.03),
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withOpacity(isDark ? 0.15 : 0.04),
+                blurRadius: 14,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: item.color.withOpacity(isDark ? 0.18 : 0.12),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Icon(item.icon, color: item.color, size: 24),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      item.title,
+                      style: GoogleFonts.outfit(
+                        color: isDark ? Colors.white : Colors.black87,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    if (item.subtitle.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        item.subtitle,
+                        style: GoogleFonts.outfit(
+                          color: isDark ? Colors.white.withOpacity(0.5) : Colors.black45,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.chevron_right_rounded,
+                color: isDark ? Colors.white.withOpacity(0.3) : Colors.black26,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFooterRow(bool isDark) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(
+          'v2.4.1',
+          style: GoogleFonts.outfit(
+            color: isDark ? Colors.white.withOpacity(0.45) : Colors.black26,
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        Row(
+          children: [
+            Container(
+              width: 8,
+              height: 8,
+              decoration: const BoxDecoration(color: Color(0xFF22C55E), shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              'Sistem Online',
+              style: GoogleFonts.outfit(
+                color: isDark ? Colors.white.withOpacity(0.55) : Colors.black45,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
               ),
             ),
           ],
         ),
-      ),
+      ],
     );
   }
 
@@ -671,6 +1143,7 @@ class _DashboardPageState extends State<DashboardPage> {
 
 class DashboardMenuItem {
   final String title;
+  final String subtitle;
   final IconData icon;
   final Color color;
   final VoidCallback onTap;
@@ -678,6 +1151,7 @@ class DashboardMenuItem {
 
   DashboardMenuItem({
     required this.title,
+    this.subtitle = '',
     required this.icon,
     required this.color,
     required this.onTap,

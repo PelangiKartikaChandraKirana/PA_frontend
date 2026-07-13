@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/api_service.dart';
+import '../services/theme_manager.dart';
 import 'dashboard_page.dart';
 
 class LoginPage extends StatefulWidget {
@@ -178,7 +180,7 @@ class _LoginPageState extends State<LoginPage> {
     return Scaffold(
       body: Stack(
         children: [
-          // Background Gradient (Dynamic)
+          // Background Gradient (Dynamic) — clean, no watermark/pattern
           Container(
             decoration: BoxDecoration(
               gradient: LinearGradient(
@@ -186,35 +188,50 @@ class _LoginPageState extends State<LoginPage> {
                 end: Alignment.bottomRight,
                 colors: isDark
                     ? [const Color(0xFF0F172A), const Color(0xFF1E293B), const Color(0xFF0F172A)]
-                    : [const Color(0xFFF8FAFC), const Color(0xFFE2E8F0), const Color(0xFFF8FAFC)],
+                    : [const Color(0xFFF8FAFC), const Color(0xFFEFF4FF), const Color(0xFFF8FAFC)],
               ),
             ),
           ),
-          // Animated Decorative Circles for depth
+          // Soft decorative circles for depth
           Positioned(
             top: -100,
             right: -50,
             child: _buildDecorativeCircle(
-              (isDark ? Colors.cyanAccent : const Color(0xFF3B82F6)).withOpacity(0.1), 
-              250
+              (isDark ? Colors.cyanAccent : const Color(0xFF3B82F6)).withOpacity(0.1),
+              250,
             ),
           ),
           Positioned(
             bottom: -50,
             left: -50,
             child: _buildDecorativeCircle(
-              (isDark ? const Color(0xFF2563EB) : const Color(0xFF93C5FD)).withOpacity(0.1), 
-              200
+              (isDark ? const Color(0xFF2563EB) : const Color(0xFF93C5FD)).withOpacity(0.1),
+              200,
             ),
           ),
-          // Batik Watermark
-          Positioned.fill(
-            child: Opacity(
-              opacity: isDark ? 0.04 : 0.15,
-              child: Image.asset(
-                'assets/images/batik_pattern.png',
-                fit: BoxFit.cover,
-                color: isDark ? null : Colors.blueGrey.withOpacity(0.12),
+          // Theme toggle
+          Positioned(
+            top: 8,
+            right: 8,
+            child: SafeArea(
+              child: Consumer<ThemeManager>(
+                builder: (context, themeManager, _) {
+                  IconData icon;
+                  if (themeManager.themeMode == ThemeMode.light) {
+                    icon = Icons.wb_sunny_rounded;
+                  } else if (themeManager.themeMode == ThemeMode.dark) {
+                    icon = Icons.nightlight_round;
+                  } else {
+                    icon = Icons.brightness_auto_rounded;
+                  }
+                  return IconButton(
+                    icon: Icon(
+                      icon,
+                      color: isDark ? Colors.cyanAccent.withOpacity(0.7) : const Color(0xFF2563EB),
+                    ),
+                    onPressed: () => themeManager.toggleTheme(),
+                  );
+                },
               ),
             ),
           ),
@@ -294,11 +311,15 @@ class _LoginPageState extends State<LoginPage> {
     return Container(
       padding: const EdgeInsets.all(32),
       decoration: BoxDecoration(
-        color: isDark ? Colors.white.withOpacity(0.05) : Colors.white.withOpacity(0.7),
+        color: isDark ? Colors.white.withOpacity(0.05) : Colors.white,
         borderRadius: BorderRadius.circular(32),
-        border: Border.all(color: isDark ? Colors.white.withOpacity(0.1) : Colors.black.withOpacity(0.05)),
+        border: Border.all(color: isDark ? Colors.white.withOpacity(0.1) : Colors.black.withOpacity(0.04)),
         boxShadow: [
-          if (!isDark) BoxShadow(color: Colors.black.withOpacity(0.05), blurRadius: 20, offset: const Offset(0, 10)),
+          BoxShadow(
+            color: isDark ? Colors.black.withOpacity(0.3) : Colors.black.withOpacity(0.06),
+            blurRadius: 24,
+            offset: const Offset(0, 12),
+          ),
         ],
       ),
       child: Column(

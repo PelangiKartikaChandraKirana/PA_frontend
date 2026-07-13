@@ -45,6 +45,7 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
   String? _activeSessionId;
   bool _livenessValid = false;
   int _currentStep = 0;
+  bool _torchOn = false;
 
   late final AnimationController _pulseController;
 
@@ -248,6 +249,22 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
     }
 
     await controller.startImageStream(_onCameraFrame);
+  }
+
+  Future<void> _toggleTorch() async {
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) return;
+    try {
+      final next = !_torchOn;
+      await controller.setFlashMode(next ? FlashMode.torch : FlashMode.off);
+      if (mounted) {
+        setState(() {
+          _torchOn = next;
+        });
+      }
+    } catch (e) {
+      debugPrint('Gagal mengubah mode senter: $e');
+    }
   }
 
   Future<void> _stopLivenessStream() async {
@@ -588,6 +605,40 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
     return isDark ? const Color(0xFFA78BFA) : const Color(0xFF7C3AED);
   }
 
+  // Label & warna tantangan untuk tiap tahap liveness: wajah -> kedip -> geleng.
+  static const List<String> _stepLabels = [
+    'STABILISASI',
+    'TANTANGAN: KEDIPKAN MATA',
+    'TANTANGAN: GELENGKAN KEPALA',
+  ];
+
+  static const List<Color> _stepColorsLight = [
+    Color(0xFF2563EB),
+    Color(0xFFF59E0B),
+    Color(0xFF7C3AED),
+  ];
+
+  static const List<Color> _stepColorsDark = [
+    Color(0xFF60A5FA),
+    Color(0xFFFBBF24),
+    Color(0xFFA78BFA),
+  ];
+
+  String _stepTitle() {
+    if (_attendanceSent || _livenessValid) return 'VERIFIKASI SELESAI';
+    final index = _currentStep.clamp(0, _stepLabels.length - 1);
+    return _stepLabels[index];
+  }
+
+  Color _stepColor(bool isDark) {
+    if (_attendanceSent || _livenessValid) {
+      return const Color(0xFF16A34A);
+    }
+    final palette = isDark ? _stepColorsDark : _stepColorsLight;
+    final index = _currentStep.clamp(0, palette.length - 1);
+    return palette[index];
+  }
+
   IconData _statusIcon() {
     if (_attendanceSent || _livenessValid) {
       return Icons.check_circle;
@@ -630,13 +681,22 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
           onPressed: () => Navigator.pop(context),
         ),
         title: Text(
-          'Absensi Wajah',
+          'Verifikasi Wajah',
           style: GoogleFonts.outfit(
             color: primaryColor,
             fontSize: 20,
             fontWeight: FontWeight.w700,
           ),
         ),
+        actions: [
+          IconButton(
+            icon: Icon(
+              _torchOn ? Icons.flash_on_rounded : Icons.flash_off_rounded,
+              color: primaryColor,
+            ),
+            onPressed: _toggleTorch,
+          ),
+        ],
       ),
       body: !_isInitialized
           ? Center(
@@ -679,19 +739,16 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
                 padding: const EdgeInsets.fromLTRB(24, 10, 24, 32),
                 child: Column(
                   children: [
-                    Opacity(
-                      opacity: 0.05,
-                      child: Image.asset(
-                        'assets/images/batik_pattern.png',
-                        height: 40,
-                        width: double.infinity,
-                        fit: BoxFit.cover,
-                        color: isDark ? Colors.white : const Color(0xFF0A2647),
-                      ),
-                    ),
+                    _buildTopProgressBar(isDark),
+                    const SizedBox(height: 24),
+                    _buildStepIndicator(isDark),
                     const SizedBox(height: 20),
+                    _buildChallengeBanner(isDark),
+                    const SizedBox(height: 24),
                     _buildCameraCircle(),
-                    const SizedBox(height: 30),
+                    const SizedBox(height: 24),
+                    _buildWarningBox(isDark),
+                    const SizedBox(height: 18),
                     _buildBottomStatus(),
                   ],
                 ),
@@ -699,6 +756,134 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
             ),
     );
   }
+
+  Widget _buildTopProgressBar(bool isDark) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(20),
+      child: LinearProgressIndicator(
+        value: _progressValue(),
+        minHeight: 6,
+        backgroundColor: isDark ? Colors.white.withOpacity(0.08) : Colors.black.withOpacity(0.05),
+        valueColor: AlwaysStoppedAnimation<Color>(_stepColor(isDark)),
+      ),
+    );
+  }
+
+  Widget _buildStepIndicator(bool isDark) {
+    final activeStep = (_attendanceSent || _livenessValid) ? 3 : _currentStep;
+
+    Widget circle(int index) {
+      final isDone = index < activeStep;
+      final isCurrent = index == activeStep;
+      final color = isDone
+          ? const Color(0xFF16A34A)
+          : isCurrent
+              ? _stepColor(isDark)
+              : (isDark ? Colors.white.withOpacity(0.15) : Colors.black.withOpacity(0.1));
+
+      return Container(
+        width: 34,
+        height: 34,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: isDone || isCurrent ? color : Colors.transparent,
+          border: Border.all(color: color, width: 2),
+        ),
+        child: isDone
+            ? const Icon(Icons.check_rounded, color: Colors.white, size: 18)
+            : Text(
+                '${index + 1}',
+                style: GoogleFonts.outfit(
+                  color: isCurrent ? Colors.white : (isDark ? Colors.white54 : Colors.black45),
+                  fontWeight: FontWeight.w800,
+                  fontSize: 14,
+                ),
+              ),
+      );
+    }
+
+    Widget connector(int index) {
+      final isDone = index < activeStep;
+      return Expanded(
+        child: Container(
+          height: 3,
+          margin: const EdgeInsets.symmetric(horizontal: 4),
+          color: isDone
+              ? const Color(0xFF16A34A)
+              : (isDark ? Colors.white.withOpacity(0.12) : Colors.black.withOpacity(0.08)),
+        ),
+      );
+    }
+
+    return Row(
+      children: [
+        circle(0),
+        connector(0),
+        circle(1),
+        connector(1),
+        circle(2),
+      ],
+    );
+  }
+
+  Widget _buildChallengeBanner(bool isDark) {
+    final color = _stepColor(isDark);
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 250),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+      decoration: BoxDecoration(
+        color: color.withOpacity(isDark ? 0.16 : 0.1),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: color.withOpacity(0.3)),
+      ),
+      child: Text(
+        _stepTitle(),
+        textAlign: TextAlign.center,
+        style: GoogleFonts.outfit(
+          color: color,
+          fontSize: 15,
+          fontWeight: FontWeight.w800,
+          letterSpacing: 0.3,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWarningBox(bool isDark) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF7F1D1D).withOpacity(0.35) : const Color(0xFFFEE2E2),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.warning_amber_rounded,
+            color: isDark ? const Color(0xFFFCA5A5) : const Color(0xFFDC2626),
+            size: 20,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'Gunakan wajah asli. Foto/Video akan ditolak sistem.',
+              style: GoogleFonts.outfit(
+                color: isDark ? const Color(0xFFFCA5A5) : const Color(0xFFB91C1C),
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                height: 1.35,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+
 
   Widget _buildCameraCircle() {
     final circleSize = MediaQuery.of(context).size.width * 0.74;
@@ -740,7 +925,9 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
                   painter: _ProgressArcPainter(
                     color: _guideColor(),
                     progress: _progressValue(),
-                    backgroundColor: Colors.grey.shade200,
+                    backgroundColor: Theme.of(context).brightness == Brightness.dark
+                        ? Colors.white.withOpacity(0.08)
+                        : Colors.grey.shade200,
                   ),
                 ),
               );
@@ -811,22 +998,14 @@ class _CameraPresensiPageState extends State<CameraPresensiPage>
       body: Stack(
         children: [
           Positioned.fill(
-            child: Opacity(
-              opacity: isDark ? 0.08 : 0.05,
-              child: Image.asset(
-                'assets/images/batik_pattern.png',
-                fit: BoxFit.cover,
-                color: isDark ? Colors.white : const Color(0xFF0A2647),
-              ),
-            ),
-          ),
-          Positioned.fill(
             child: Container(
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
-                  colors: [bgColor.withOpacity(0.2), bgColor],
+                  colors: isDark
+                      ? [primaryColor.withOpacity(0.08), bgColor]
+                      : [primaryColor.withOpacity(0.04), bgColor],
                 ),
               ),
             ),
