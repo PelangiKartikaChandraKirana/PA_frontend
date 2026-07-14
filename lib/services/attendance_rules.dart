@@ -38,15 +38,24 @@ class AttendanceRules {
     if (!force &&
         _lastScheduleSyncAt != null &&
         now.difference(_lastScheduleSyncAt!) < const Duration(minutes: 5)) {
+      // DEBUG: hapus print ini setelah masalah sync selesai didiagnosa
+      print('DEBUG SYNC: dilewati karena masih dalam cache 5 menit');
       return;
     }
 
+    // DEBUG: hapus print ini setelah masalah sync selesai didiagnosa
+    print('DEBUG SYNC: mulai sync jadwal...');
     _isSyncInProgress = true;
     try {
       final response = await _apiService.getAttendanceSchedules();
+      // DEBUG: hapus print ini setelah masalah sync selesai didiagnosa
+      print('DEBUG SYNC RESPONSE: $response');
+
       final categories = (response['categories'] as List?) ?? const [];
       final schedules = (response['schedules'] as List?) ?? const [];
-
+      // DEBUG: hapus print ini setelah masalah sync selesai didiagnosa
+      print(
+          'DEBUG SYNC: categories=${categories.length}, schedules=${schedules.length}');
 
       final Map<int, int> categoryPriority = {};
       final Map<int, DateTime?> categoryStart = {};
@@ -112,8 +121,17 @@ class AttendanceRules {
       });
 
       _scheduleEntries = parsed;
+      // DEBUG: hapus print ini setelah masalah sync selesai didiagnosa
+      print('DEBUG SYNC: total schedule entries ter-parse = ${parsed.length}');
+      for (final e in parsed) {
+        print(
+            'DEBUG SYNC entry: day=${e.dayOfWeek} start=${e.startMinutes} end=${e.endMinutes} prio=${e.categoryPriority}');
+      }
       _lastScheduleSyncAt = now;
-    } catch (_) {
+    } catch (e, stack) {
+      // DEBUG: hapus print ini setelah masalah sync selesai didiagnosa
+      print('DEBUG SYNC ERROR: $e');
+      print('DEBUG SYNC STACK: $stack');
       // Keep previous cache if API is temporarily unavailable.
     } finally {
       _isSyncInProgress = false;
@@ -144,7 +162,6 @@ class AttendanceRules {
     }
   }
 
-
   static AttendanceMode _officialMode(DateTime now) {
     final int weekday = now.weekday; // 1 = Senin ... 7 = Minggu
     final int minutes = now.hour * 60 + now.minute;
@@ -157,9 +174,13 @@ class AttendanceRules {
     }
 
     const earlyBufferMinutes = 60; // boleh presensi masuk max 1 jam lebih awal
+    // FIX: beri toleransi checkout yang telat, supaya tidak jatuh ke outsideHours
+    const lateBufferMinutes = 180; // boleh presensi pulang sampai 3 jam setelah jam pulang resmi
+
     final windowStart =
         (schedule.startMinutes - earlyBufferMinutes).clamp(0, 24 * 60);
-    final windowEnd = schedule.endMinutes;
+    final windowEnd =
+        (schedule.endMinutes + lateBufferMinutes).clamp(0, 24 * 60); // FIX
     final midPoint = (schedule.startMinutes + schedule.endMinutes) ~/ 2;
 
     if (minutes < windowStart || minutes > windowEnd) {
@@ -188,7 +209,6 @@ class AttendanceRules {
     }
   }
 
-  
   static String getModeValue(AttendanceMode mode) {
     if (mode == AttendanceMode.checkIn) return 'masuk';
     if (mode == AttendanceMode.apel) return 'apel';
@@ -196,16 +216,23 @@ class AttendanceRules {
 
     // mode == outsideHours
     final schedule = _lastMatchedSchedule;
+    final serverNow =
+        ServerTimeService.isSynced ? ServerTimeService.now() : DateTime.now();
+
     if (schedule != null) {
-      final serverNow =
-          ServerTimeService.isSynced ? ServerTimeService.now() : DateTime.now();
       final minutes = serverNow.hour * 60 + serverNow.minute;
       final midPoint = (schedule.startMinutes + schedule.endMinutes) ~/ 2;
       return minutes < midPoint ? 'masuk' : 'pulang';
     }
 
-
-    return 'masuk';
+    // FIX: sebelumnya kode ini selalu `return 'masuk';` apapun jam berapa
+    // sekarang, ini adalah bug utama yang membuat checkout tidak pernah
+    // tercatat ketika _lastMatchedSchedule null (misalnya jadwal belum
+    // ter-sync dari API). Sekarang fallback tetap menghitung berdasarkan
+    // jam saat ini, dengan tengah hari (12:00) sebagai pembatas darurat.
+    final fallbackMidPoint = 12 * 60;
+    final minutes = serverNow.hour * 60 + serverNow.minute;
+    return minutes < fallbackMidPoint ? 'masuk' : 'pulang';
   }
 
   static _ScheduleEntry? _scheduleForWeekday(int weekday, DateTime now) {
